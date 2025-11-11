@@ -1,0 +1,765 @@
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import javax.swing.plaf.basic.BasicProgressBarUI;
+import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.nio.file.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+// Clase principal del programa
+public class Main {
+
+    // Duraciones por defecto (en minutos). Se convierten a segundos en la App.
+    private static final int FOCUS_MINUTES = 25;
+    private static final int SHORT_BREAK_MINUTES = 5;
+
+    // Estados válidos de la máquina de estados del temporizador
+    enum State { IDLE, FOCUS_RUNNING, FOCUS_PAUSED, BREAK_RUNNING, BREAK_PAUSED }
+
+    // Ruta del archivo CSV para registrar sesiones (historial simple)
+    static final Path LOG_FILE = Paths.get(System.getProperty("user.home"), "pomodoro_log.csv");
+
+    // Tareas y Pasos
+    // Tarea con estimación de pomodoros y conteo de avanzados
+    static class Task {
+        String title;              // título de la tarea
+        int est;                   // estimación de pomodoros
+        int done;                  // pomodoros completados
+        final List<Step> steps = new ArrayList<>(); // pasos/etapas internos
+
+        Task(String t, int e){ title=t; est=Math.max(1, e); }
+
+        // Porcentaje de avance de la tarea
+        int progressPct(){ return Math.min(100, (int)Math.round(100.0 * done / Math.max(1, est))); }
+
+        @Override public String toString(){ return title + "  ["+done+"/"+est+"]"; }
+    }
+
+    // Paso simple con estado de completado
+    static class Step {
+        String text;
+        boolean completed;
+        Step(String t){ text=t; }
+        @Override public String toString(){ return (completed? "✓ " : "• ") + text; }
+    }
+
+    // "Estadísticas" y Gamificación
+
+    static class Stats {
+        // Acumulados globales
+        int totalPomodoros = 0;
+        int totalFocusSeconds = 0;
+        int totalBreakSeconds = 0;
+
+        // Acumulados del día
+        LocalDate today = LocalDate.now();
+        int dailyPomodoros = 0;
+        int dailyFocus = 0;
+        int dailyBreak = 0;
+
+        // Gamificación
+        int points = 0;                // +10 por cada pomodoro de enfoque
+        int longestStreak = 0;         // racha más larga (en días)
+        int currentStreak = 0;         // racha actual
+        LocalDate lastActiveDay = null;
+        final List<String> badges = new ArrayList<>();
+
+        // Ventana móvil: últimos 7 días (fecha -> # pomodoros de enfoque)
+        final LinkedHashMap<LocalDate, Integer> last7 = new LinkedHashMap<>();
+
+        // Reinicia contadores diarios cuando cambia el día
+        void rollToday(){
+            if (!LocalDate.now().equals(today)){
+                today = LocalDate.now();
+                dailyPomodoros = 0;
+                dailyFocus = 0;
+                dailyBreak = 0;
+            }
+        }
+
+        // Registra un bloque de enfoque completado
+        void addFocusBlock(int seconds){
+            totalPomodoros++;
+            totalFocusSeconds += seconds;
+
+            rollToday();
+            dailyPomodoros++;
+            dailyFocus += seconds;
+            points += 10;
+
+            // Lógica de racha (si trabajaste hoy y ayer seguidos, incrementa)
+            LocalDate d = LocalDate.now();
+            if (lastActiveDay == null || lastActiveDay.equals(d.minusDays(1))) currentStreak++;
+            else if (!d.equals(lastActiveDay)) currentStreak = 1;
+            lastActiveDay = d;
+            longestStreak = Math.max(longestStreak, currentStreak);
+
+            // Ventana de 7 días
+            last7.merge(d, 1, Integer::sum);
+            trim7();
+
+            // Revisa si se desbloquean badges
+            checkBadges();
+        }
+
+        // Registra un bloque de descanso completado
+        void addBreakBlock(int seconds){
+            totalBreakSeconds += seconds;
+            rollToday();
+            dailyBreak += seconds;
+        }
+
+        // Mantiene en el mapa exactamente las últimas 7 fechas (incluyendo 0s)
+        private void trim7(){
+            LocalDate t = LocalDate.now();
+            LinkedHashMap<LocalDate, Integer> fixed = new LinkedHashMap<>();
+            for (int i = 6; i >= 0; i--) {
+                LocalDate d = t.minusDays(i);
+                fixed.put(d, last7.getOrDefault(d, 0));
+            }
+            last7.clear();
+            last7.putAll(fixed);
+        }
+
+        // Desbloqueo básico de insignias
+        void checkBadges(){
+            if (totalPomodoros >= 20 && !badges.contains("20 Pomodoros")) badges.add("20 Pomodoros");
+            if (currentStreak >= 7 && !badges.contains("Streak 7 días")) badges.add("Streak 7 días");
+            if (totalFocusSeconds >= 3600 && !badges.contains("1 hora de enfoque")) badges.add("1 hora de enfoque");
+        }
+
+        // Formatea segundos a "Xh YYm"
+        String hhmm(int secs){
+            int h = secs / 3600;
+            int m = (secs % 3600) / 60;
+            return String.format("%dh %02dm", h, m);
+        }
+
+        // Promedio de pomodoros por día en la ventana de 7 días
+        double avgPomPerDay(){
+            if (last7.isEmpty()) return 0;
+            int sum = last7.values().stream().mapToInt(Integer::intValue).sum();
+            return sum / 7.0;
+        }
+
+        // Promedio de minutos de enfoque por día (desde que existe registro)
+        double avgFocusMinPerDay(){
+            int days = Math.max(1, last7.size());
+            return (totalFocusSeconds / 60.0) / days;
+        }
+    }
+
+    //  Visuales
+
+    static class Theme {
+        // Colores base
+        static final Color BG = new Color(0xB599CC);
+        static final Color CARD = new Color(0x1E2126);
+        static final Color FG = new Color(0xB599CC);
+        static final Color SUB = new Color(0xA782BD);
+        static final Color ACCENT = new Color(0x936CF5);
+        static final Color OK = new Color(0x4CAF50);
+
+        // Aplica UI defaults (no dependemos de LAF externos)
+        static void apply(){
+            try { UIManager.setLookAndFeel(UIManager.getInstalledLookAndFeels()[1].getClassName()); } catch(Exception ignored){}
+            UIManager.put("Panel.background", BG);
+            UIManager.put("OptionPane.background", CARD);
+            UIManager.put("OptionPane.messageForeground", FG);
+            UIManager.put("Label.foreground", FG);
+            UIManager.put("Button.background", CARD);
+            UIManager.put("Button.foreground", FG);
+            UIManager.put("List.background", CARD);
+            UIManager.put("List.foreground", FG);
+            UIManager.put("ScrollPane.background", BG);
+            UIManager.put("ProgressBar.background", new Color(0x2A2E35));
+            UIManager.put("ProgressBar.foreground", ACCENT);
+        }
+    }
+
+    // Panel tipo tarjeta
+
+    static class CardPanel extends JPanel {
+        // **Constructor sin argumentos
+        CardPanel(){ this(new BorderLayout()); }
+
+        // Constructor que permite definir un LayoutManager
+        CardPanel(LayoutManager lm){
+            super(lm);
+            setOpaque(false);
+            setBorder(new EmptyBorder(12,12,12,12));
+        }
+
+        // Dibuja fondo redondeado
+        @Override protected void paintComponent(Graphics g){
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(Theme.CARD);
+            g2.fillRoundRect(0,0,getWidth(),getHeight(),20,20);
+            g2.dispose();
+            super.paintComponent(g);
+        }
+    }
+
+    // Mini gráfico de barras (últimos 7 días)
+
+    static class WeekChart extends JPanel {
+        final Stats stats;
+        WeekChart(Stats s){ stats=s; setPreferredSize(new Dimension(240,120)); setOpaque(false); }
+
+        @Override protected void paintComponent(Graphics g){
+            super.paintComponent(g);
+            Graphics2D g2=(Graphics2D)g;
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+            int w=getWidth(), h=getHeight(), pad=16;
+            int bars=7, gap=8;
+            int bw=(w-2*pad-(bars-1)*gap)/bars;
+
+            int max = Math.max(1, stats.last7.values().stream().mapToInt(Integer::intValue).max().orElse(1));
+            int x=pad;
+
+            // Dibuja cada barra (un día)
+            for (Map.Entry<LocalDate,Integer> e: stats.last7.entrySet()){
+                int val=e.getValue();
+                int bh=(int)Math.round((h-2*pad) * (val/(double)max));
+                int y=h-pad-bh;
+
+                g2.setColor(Theme.ACCENT);
+                g2.fillRoundRect(x,y,bw,bh,8,8);
+
+                // Etiqueta del día (primera letra)
+                g2.setColor(Theme.SUB);
+                String s= e.getKey().getDayOfWeek().name().substring(0,1);
+                g2.drawString(s, x+(bw-6)/2, h-4);
+
+                x+=bw+gap;
+            }
+        }
+    }
+
+    // Renderer de la lista de tareas con barra de progreso -
+
+    static class TaskRenderer extends JPanel implements ListCellRenderer<Task> {
+        JProgressBar bar = new JProgressBar(0,100);
+        JLabel title = new JLabel();
+
+        TaskRenderer(){
+            setLayout(new BorderLayout(6,6));
+            setOpaque(true);
+            bar.setUI(new BasicProgressBarUI());
+            bar.setStringPainted(true);
+            bar.setBorderPainted(false);
+            add(title, BorderLayout.NORTH);
+            add(bar, BorderLayout.SOUTH);
+            setBorder(new EmptyBorder(6,6,6,6));
+        }
+
+        @Override
+        public Component getListCellRendererComponent(JList<? extends Task> list, Task value, int index,
+                                                      boolean isSelected, boolean cellHasFocus) {
+            setBackground(isSelected ? list.getSelectionBackground() : Theme.CARD);
+            title.setForeground(Theme.FG);
+            title.setText(value.title + "  ["+value.done+"/"+value.est+"]");
+            bar.setValue(value.progressPct());
+            bar.setForeground(value.progressPct()>=100 ? Theme.OK : Theme.ACCENT);
+            return this;
+        }
+    }
+
+    // Widget para KPI (tarjeta + etiqueta de valor)
+
+    static class KpiWidget {
+        final JPanel panel;    // tarjeta completa
+        final JLabel value;    // etiqueta a actualizar dinámicamente
+
+        KpiWidget(String title, String initial){
+            panel = new CardPanel(new BorderLayout());
+            JLabel t = new JLabel(title);
+            t.setForeground(Theme.SUB);
+            value = new JLabel(initial);
+            value.setForeground(Theme.FG);
+            value.setFont(value.getFont().deriveFont(Font.BOLD,18f));
+            panel.add(t, BorderLayout.NORTH);
+            panel.add(value, BorderLayout.CENTER);
+        }
+    }
+
+    //Aplicación (UI + lógica del temporizador)
+
+    static class App {
+
+        // Longitudes en segundos
+        int focusLen = FOCUS_MINUTES * 60;
+        int breakLen = SHORT_BREAK_MINUTES * 60;
+
+        // Estado del temporizador
+        State state = State.IDLE;
+        int remaining = focusLen;
+        boolean currentIsFocus = true;
+
+        // **Usamos javax.swing.Timer explícitamente** para evitar ambigüedad
+        javax.swing.Timer timer;
+
+        // Estadísticas
+        final Stats stats = new Stats();
+
+        // Modelo de tareas y referencia a la activa
+        DefaultListModel<Task> taskModel = new DefaultListModel<>();
+        Task activeTask = null;
+
+        // Componentes principales
+        JFrame frame;
+        JLabel lblState, lblTime, lblActive;
+        JButton btnStart, btnPause, btnReset, btnSkip, btnAdd, btnDel, btnSteps, btnReport, btnFocusMode;
+        JList<Task> list;
+        WeekChart chart;
+
+        // KPIs
+        KpiWidget k1, k2, k3, k4;
+
+        // Paneles que se ocultan en "Focus Mode"
+        JPanel left, right, center;
+        boolean focusMode = false;
+
+        // Construye la interfaz
+        void buildUI() {
+            Theme.apply(); // aplica tema oscuro
+
+            frame = new JFrame("Pomodoro");
+            frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+            frame.setMinimumSize(new Dimension(1080, 600));
+            frame.setLocationRelativeTo(null);
+
+            JPanel root = new JPanel(new BorderLayout(16,16));
+            root.setBorder(new EmptyBorder(16,16,16,16));
+            frame.setContentPane(root);
+
+            // --------- Panel izquierdo: Tareas ---------
+            left = new CardPanel(new BorderLayout(8,8));
+            JLabel tTitle = h6("Tasks");
+            left.add(tTitle, BorderLayout.NORTH);
+
+            list = new JList<>(taskModel);
+            list.setCellRenderer(new TaskRenderer());
+            list.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+            left.add(new JScrollPane(list), BorderLayout.CENTER);
+
+            JPanel tBtns = new JPanel(new GridLayout(1,3,8,8));
+            tBtns.setOpaque(false);
+            btnAdd = pill("+ Add");
+            btnDel = pill("Delete");
+            btnSteps = pill("Steps");
+            tBtns.add(btnAdd); tBtns.add(btnDel); tBtns.add(btnSteps);
+            left.add(tBtns, BorderLayout.SOUTH);
+
+            // --------- Panel central: Reloj y controles ---------
+            center = new CardPanel(new BorderLayout());
+            JPanel c = new JPanel();
+            c.setOpaque(false);
+            c.setLayout(new BoxLayout(c, BoxLayout.Y_AXIS));
+            c.add(Box.createVerticalGlue());
+
+            lblState = h6("READY (FOCUS)");
+            lblState.setAlignmentX(Component.CENTER_ALIGNMENT);
+            c.add(lblState);
+            c.add(Box.createVerticalStrut(8));
+
+            lblTime = new JLabel(formatMMSS(remaining), SwingConstants.CENTER);
+            lblTime.setAlignmentX(Component.CENTER_ALIGNMENT);
+            lblTime.setForeground(Theme.FG);
+            lblTime.setFont(lblTime.getFont().deriveFont(Font.BOLD, 96f));
+            c.add(lblTime);
+            c.add(Box.createVerticalStrut(12));
+
+            JPanel controls = new JPanel(new GridLayout(1,5,10,10));
+            controls.setOpaque(false);
+            btnStart = pill("Start");
+            btnPause = pill("Pause");
+            btnReset = pill("Reset");
+            btnSkip  = pill("Skip Break");
+            btnReport = pill("Daily Report");
+            controls.add(btnStart); controls.add(btnPause); controls.add(btnReset); controls.add(btnSkip); controls.add(btnReport);
+            c.add(controls);
+            c.add(Box.createVerticalStrut(8));
+
+            btnFocusMode = pill("Focus Mode");
+            btnFocusMode.setAlignmentX(Component.CENTER_ALIGNMENT);
+            c.add(btnFocusMode);
+            c.add(Box.createVerticalGlue());
+
+            center.add(c, BorderLayout.CENTER);
+
+            // --------- Panel derecho: Info y estadísticas ---------
+            right = new CardPanel();
+            right.setLayout(new BoxLayout(right, BoxLayout.Y_AXIS));
+            right.add(h6("Info & Stats"));
+
+            lblActive = new JLabel("Active Task: (none)");
+            lblActive.setForeground(Theme.SUB);
+            right.add(Box.createVerticalStrut(6));
+            right.add(lblActive);
+
+            right.add(Box.createVerticalStrut(12));
+
+            // KPIs (tarjetas)
+            JPanel kpis = new JPanel(new GridLayout(2,2,10,10));
+            kpis.setOpaque(false);
+            k1 = new KpiWidget("Avance global", "0%");
+            k2 = new KpiWidget("ETA restante", "—");
+            k3 = new KpiWidget("Focus vs Break (hoy)", "—");
+            k4 = new KpiWidget("Promedios", "—");
+            kpis.add(k1.panel); kpis.add(k2.panel); kpis.add(k3.panel); kpis.add(k4.panel);
+            right.add(kpis);
+
+            right.add(Box.createVerticalStrut(8));
+
+            // Gráfico 7 días
+            stats.trim7(); // asegura inicialización de la ventana
+            chart = new WeekChart(stats);
+            CardPanel chartCard = new CardPanel(new BorderLayout());
+            chartCard.add(new JLabel("Pomodoros — últimos 7 días"), BorderLayout.NORTH);
+            chartCard.add(chart, BorderLayout.CENTER);
+            right.add(chartCard);
+
+            right.add(Box.createVerticalStrut(8));
+            right.add(h6("Badges"));
+            // Etiquetas tipo "chips" (se actualizan en refreshHUD)
+            JLabel chipsBadges = new JLabel("—");
+            chipsBadges.setName("chipsBadges"); // referencia rápida por nombre
+            right.add(chipsBadges);
+            right.add(Box.createVerticalGlue());
+
+            // Añade los 3 paneles al root
+            root.add(left, BorderLayout.WEST);
+            root.add(center, BorderLayout.CENTER);
+            root.add(right, BorderLayout.EAST);
+
+            // **Timer explícito de Swing** (1 segundo por tick)
+            timer = new javax.swing.Timer(1000, this::onTick);
+
+            // Conecta acciones de botones y lista
+            wireActions();
+
+            // Refresca interfaz
+            refreshHUD();
+
+            // Muestra ventana
+            frame.setVisible(true);
+        }
+
+        // ------------------ Lógica por cada "tick" del temporizador ------------------
+        void onTick(ActionEvent e){
+            // Solo avanza si estamos corriendo foco o descanso
+            if (!(state == State.FOCUS_RUNNING || state == State.BREAK_RUNNING)) return;
+
+            remaining--;
+
+            // Si llega a cero, se cierra el bloque actual
+            if (remaining <= 0) {
+                timer.stop();
+                boolean wasFocus = (state == State.FOCUS_RUNNING);
+                state = State.IDLE;
+
+                if (wasFocus) {
+                    // Incrementa progreso de la tarea activa
+                    if (activeTask != null) { activeTask.done++; list.repaint(); }
+                    // Actualiza estadísticas y guarda en CSV
+                    stats.addFocusBlock(currentIsFocus ? focusLen : 0);
+                    appendLog(LocalDateTime.now(), activeTask==null ? "(none)" : activeTask.title,
+                            currentIsFocus ? focusLen : 0, "FOCUS");
+
+                    // Arranca descanso automático
+                    startInterval(breakLen, false);
+                } else {
+                    // Termina descanso, registra y vuelve a estado listo para foco
+                    stats.addBreakBlock(breakLen);
+                    appendLog(LocalDateTime.now(), "(break)", breakLen, "BREAK");
+                    currentIsFocus = true;
+                    remaining = focusLen;
+                    state = State.IDLE;
+                    JOptionPane.showMessageDialog(frame, "Break finished. Ready for a new focus time!");
+                }
+            }
+            refreshHUD();
+        }
+
+        // Inicia un intervalo (enfoque o descanso)
+        void startInterval(int seconds, boolean focus){
+            currentIsFocus = focus;
+            remaining = seconds;
+            state = focus ? State.FOCUS_RUNNING : State.BREAK_RUNNING;
+
+            // Bloquea edición de tareas durante foco para reducir distracciones
+            boolean lock = focus;
+            list.setEnabled(!lock); btnAdd.setEnabled(!lock); btnDel.setEnabled(!lock); btnSteps.setEnabled(!lock);
+
+            timer.start();
+            refreshHUD();
+        }
+
+        // Pausa / reanuda / resetea / salta descanso
+        void pause(){ if (state==State.FOCUS_RUNNING) state=State.FOCUS_PAUSED; else if (state==State.BREAK_RUNNING) state=State.BREAK_PAUSED; timer.stop(); refreshHUD(); }
+        void resume(){ if (state==State.FOCUS_PAUSED) state=State.FOCUS_RUNNING; else if (state==State.BREAK_PAUSED) state=State.BREAK_RUNNING; timer.start(); refreshHUD(); }
+        void reset(){ timer.stop(); state=State.IDLE; remaining=currentIsFocus?focusLen:breakLen; unlock(); refreshHUD(); }
+        void skipBreak(){ if (state==State.BREAK_RUNNING || state==State.BREAK_PAUSED){ timer.stop(); stats.addBreakBlock(remaining); currentIsFocus=true; remaining=focusLen; state=State.IDLE; refreshHUD(); } }
+        void unlock(){ list.setEnabled(true); btnAdd.setEnabled(true); btnDel.setEnabled(true); btnSteps.setEnabled(true); }
+
+        // Conexión de acciones de UI
+        void wireActions(){
+            btnStart.addActionListener(e -> {
+                if (state==State.IDLE) startInterval(currentIsFocus?focusLen:breakLen, currentIsFocus);
+                else if (state==State.FOCUS_PAUSED || state==State.BREAK_PAUSED) resume();
+            });
+            btnPause.addActionListener(e -> { if (state!=State.IDLE) pause(); });
+            btnReset.addActionListener(e -> reset());
+            btnSkip.addActionListener(e -> skipBreak());
+            btnReport.addActionListener(e -> showDailyReport());
+            btnFocusMode.addActionListener(e -> toggleFocusMode());
+
+            btnAdd.addActionListener(e -> {
+                JTextField name = new JTextField();
+                JSpinner est = new JSpinner(new SpinnerNumberModel(1,1,50,1));
+                JPanel p = new JPanel(new GridLayout(0,1,6,6)); p.setOpaque(false);
+                p.add(lbl("Title:")); p.add(name);
+                p.add(lbl("Estimated pomodoros:")); p.add(est);
+                int ok = JOptionPane.showConfirmDialog(frame, p, "Add Task", JOptionPane.OK_CANCEL_OPTION);
+                if (ok == JOptionPane.OK_OPTION) {
+                    String title = name.getText().trim(); if (title.isEmpty()) title = "Untitled";
+                    Task t = new Task(title, (int) est.getValue());
+                    taskModel.addElement(t);
+                    if (activeTask == null) activeTask = t;
+                    list.setSelectedValue(t, true);
+                    refreshHUD();
+                }
+            });
+
+            btnDel.addActionListener(e -> {
+                int idx = list.getSelectedIndex();
+                if (idx >= 0) {
+                    Task rem = taskModel.remove(idx);
+                    if (rem == activeTask) activeTask = taskModel.isEmpty() ? null : taskModel.get(0);
+                    refreshHUD();
+                }
+            });
+
+            btnSteps.addActionListener(e -> editSteps());
+
+            list.addListSelectionListener(e -> {
+                if (!e.getValueIsAdjusting()){
+                    Task sel = list.getSelectedValue();
+                    if (sel != null) activeTask = sel;
+                    refreshHUD();
+                }
+            });
+        }
+
+        // Focus Mode: oculta panel izquierdo y derecho, deja solo el reloj
+        void toggleFocusMode(){
+            focusMode = !focusMode;
+            left.setVisible(!focusMode);
+            right.setVisible(!focusMode);
+            btnFocusMode.setText(focusMode ? "Exit Focus Mode" : "Focus Mode");
+            frame.revalidate(); frame.repaint();
+        }
+
+        // Editor de pasos para la tarea activa
+        void editSteps(){
+            Task t = activeTask;
+            if (t == null){ JOptionPane.showMessageDialog(frame, "Select a task first."); return; }
+
+            DefaultListModel<Step> stepModel = new DefaultListModel<>();
+            t.steps.forEach(stepModel::addElement);
+            JList<Step> stepList = new JList<>(stepModel);
+            stepList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+            stepList.setBackground(Theme.CARD); stepList.setForeground(Theme.FG);
+
+            JButton add = pill("+");
+            JButton del = pill("-");
+            JButton toggle = pill("Toggle ✓");
+            JPanel btns = new JPanel(new GridLayout(1,3,6,6)); btns.setOpaque(false);
+            btns.add(add); btns.add(del); btns.add(toggle);
+
+            add.addActionListener(ev -> {
+                String s = JOptionPane.showInputDialog(frame, "New step:");
+                if (s != null && !s.trim().isEmpty()) stepModel.addElement(new Step(s.trim()));
+            });
+            del.addActionListener(ev -> {
+                int i = stepList.getSelectedIndex();
+                if (i>=0) stepModel.remove(i);
+            });
+            toggle.addActionListener(ev -> {
+                int i = stepList.getSelectedIndex();
+                if (i>=0){ Step st = stepModel.get(i); st.completed = !st.completed; stepList.repaint(); }
+            });
+
+            JPanel panel = new CardPanel(new BorderLayout(6,6));
+            panel.add(new JScrollPane(stepList), BorderLayout.CENTER);
+            panel.add(btns, BorderLayout.SOUTH);
+
+            int ok = JOptionPane.showConfirmDialog(frame, panel, "Steps for: "+t.title, JOptionPane.OK_CANCEL_OPTION);
+            if (ok == JOptionPane.OK_OPTION){
+                t.steps.clear();
+                for (int i=0;i<stepModel.size();i++) t.steps.add(stepModel.get(i));
+            }
+        }
+
+        // Reporte rápido del día (modal)
+        void showDailyReport(){
+            stats.rollToday();
+            String ratio = String.format("%.0f%% focus",
+                    100.0 * stats.dailyFocus / Math.max(1.0, (stats.dailyFocus + stats.dailyBreak)));
+            String msg = "📅 " + stats.today.format(DateTimeFormatter.ISO_DATE) + "\n"
+                    + "Pomodoros: " + stats.dailyPomodoros + "\n"
+                    + "Focus: " + stats.hhmm(stats.dailyFocus) + " | Break: " + stats.hhmm(stats.dailyBreak) + " ("+ratio+")\n\n"
+                    + "⭐ Puntos: " + stats.points + " | 🔥 Streak: " + stats.currentStreak + " (max " + stats.longestStreak + ")\n"
+                    + "🏅 Badges: " + (stats.badges.isEmpty()? "—" : String.join(", ", stats.badges));
+            JOptionPane.showMessageDialog(frame, msg, "Daily Report", JOptionPane.INFORMATION_MESSAGE);
+        }
+
+        // Refresca HUD: estados, botones, KPIs, badges y gráfico
+        void refreshHUD(){
+            // Estado textual
+            switch (state){
+                case IDLE -> lblState.setText(currentIsFocus ? "READY (FOCUS)" : "READY (BREAK)");
+                case FOCUS_RUNNING, FOCUS_PAUSED -> lblState.setText("FOCUS");
+                case BREAK_RUNNING, BREAK_PAUSED -> lblState.setText("BREAK");
+            }
+            // Reloj y tarea activa
+            lblTime.setText(formatMMSS(remaining));
+            lblActive.setText("Active Task: " + (activeTask==null? "(none)" : activeTask.toString()));
+
+            // Habilitación de controles
+            boolean running = (state == State.FOCUS_RUNNING || state == State.BREAK_RUNNING);
+            boolean idle    = (state == State.IDLE);
+            btnStart.setEnabled(!running);
+            btnPause.setEnabled(!idle);
+            btnReset.setEnabled(!idle);
+            btnSkip.setEnabled(state == State.BREAK_RUNNING || state == State.BREAK_PAUSED);
+
+            // KPIs
+            k1.value.setText(pctGlobal() + "%");
+            k2.value.setText(etaText());
+            k3.value.setText(stats.hhmm(stats.dailyFocus) + " / " + stats.hhmm(stats.dailyBreak));
+            k4.value.setText(String.format("%.2f pom/día · %.0f min/día",
+                    stats.avgPomPerDay(), stats.avgFocusMinPerDay()));
+
+            // Chips de badges
+            JLabel chips = findChipsLabel(right);
+            chips.setText(renderBadges(stats.badges));
+
+            // Redibuja gráfico
+            chart.repaint();
+        }
+
+        // Porcentaje de avance global (todas las tareas)
+        int pctGlobal(){
+            int est=0, done=0;
+            for (int i=0;i<taskModel.getSize();i++){
+                Task t=taskModel.get(i);
+                est += Math.max(1, t.est);
+                done += Math.min(t.done, t.est);
+            }
+            if (est==0) return 0;
+            return Math.min(100, (int)Math.round(100.0 * done / est));
+        }
+
+        // ETA: tiempo estimado restante según pomodoros faltantes
+        String etaText(){
+            int remainingPoms=0;
+            for (int i=0;i<taskModel.getSize();i++){
+                Task t=taskModel.get(i);
+                remainingPoms += Math.max(0, t.est - t.done);
+            }
+            if (remainingPoms<=0) return "—";
+            int secs = remainingPoms * focusLen;
+            int h=secs/3600, m=(secs%3600)/60;
+            return String.format("%dh %02dm", h, m);
+        }
+
+        // Utilidades UI
+        static String formatMMSS(int sec){ if (sec<0) sec=0; return String.format("%02d:%02d", sec/60, sec%60); }
+        JLabel h6(String text){ JLabel l=new JLabel(text); l.setFont(l.getFont().deriveFont(Font.BOLD, 16f)); l.setForeground(Theme.FG); return l; }
+        JLabel lbl(String t){ JLabel l=new JLabel(t); l.setForeground(Theme.FG); return l; }
+        JButton pill(String t){ JButton b=new JButton(t); b.setFocusPainted(false); b.setBorder(BorderFactory.createEmptyBorder(10,14,10,14)); return b; }
+
+        // Busca la etiqueta de chips en el panel derecho por nombre
+        JLabel findChipsLabel(Container parent){
+            for (Component c : parent.getComponents()){
+                if (c instanceof JLabel j && "chipsBadges".equals(j.getName())) return j;
+                if (c instanceof Container) {
+                    JLabel found = findChipsLabel((Container)c);
+                    if (found != null) return found;
+                }
+            }
+            return new JLabel(); // fallback (no debería ocurrir)
+        }
+
+        // Renderiza badges como "chips" HTML
+        String renderBadges(List<String> badges){
+            if (badges.isEmpty()) return "<html>—</html>";
+            StringBuilder sb = new StringBuilder("<html>");
+            for (String b : badges){
+                sb.append("<span style='border:1px solid #6C8DF5; padding:2px 6px; margin-right:6px; border-radius:10px; color:#E8EAED;'>")
+                        .append(b).append("</span>");
+            }
+            sb.append("</html>");
+            return sb.toString();
+        }
+
+        // Escribe una fila CSV (datetime, task, seconds, type)
+        void appendLog(LocalDateTime when, String taskTitle, int seconds, String type){
+            try {
+                if (!Files.exists(LOG_FILE)) {
+                    // Crea archivo con encabezado si no existe
+                    Files.createDirectories(LOG_FILE.getParent());
+                    Files.createFile(LOG_FILE);
+                    try (BufferedWriter w = Files.newBufferedWriter(LOG_FILE, StandardOpenOption.APPEND)){
+                        w.write("datetime,task,seconds,type\n");
+                    }
+                }
+                try (BufferedWriter w = Files.newBufferedWriter(LOG_FILE, StandardOpenOption.APPEND)){
+                    w.write(when + "," + escapeCsv(taskTitle) + "," + seconds + "," + type + "\n");
+                }
+            } catch (IOException ex){
+                // No fatal: avisamos una sola vez
+                JOptionPane.showMessageDialog(frame, "Warning: could not write log file: " + LOG_FILE);
+            }
+        }
+
+        // Escapa comas y comillas para formato CSV
+        String escapeCsv(String s){
+            if (s.contains(",") || s.contains("\"")) return "\"" + s.replace("\"","\"\"") + "\"";
+            return s;
+        }
+    }
+
+    //  Método main: inicia la app con datos semilla 
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(() -> {
+            App app = new App();
+
+            // Datos de ejemplo
+            Task t1 = new Task("Computer Science IA", 4);
+            t1.steps.add(new Step("Define success criteria"));
+            t1.steps.add(new Step("Implement timer model"));
+            t1.steps.add(new Step("Add stats & badges"));
+
+            Task t2 = new Task("Play Silksong!! :)", 3);
+
+            app.taskModel.addElement(t1);
+            app.taskModel.addElement(t2);
+            app.activeTask = t1;
+
+            app.buildUI();
+        });
+    }
+}
